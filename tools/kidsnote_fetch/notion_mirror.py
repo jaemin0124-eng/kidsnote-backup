@@ -34,6 +34,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from secret_input import clean_secret, normalize_notion_id, normalize_token  # local module
+from secret_input import safe_err as _safe_err, safe_url as _safe_url  # local module
+import doc_text  # local module
 
 
 def _build_retrying_session() -> requests.Session:
@@ -420,19 +422,6 @@ def _looks_like_input_copy(output: str, input_text: str) -> bool:
     return out_n[:25] in body_n
 
 
-def _safe_url(url: str) -> str:
-    """Strip query string from a URL so signed-URL tokens never reach logs.
-
-    Kidsnote media URLs carry temporary signed-URL tokens (S3-style ``?Signature=…``)
-    that can be replayed before they expire. The path/host part is fine for
-    debugging which asset failed; the query string is the only sensitive bit,
-    so drop it.
-    """
-    if not isinstance(url, str):
-        return str(url)
-    return url.split("?", 1)[0]
-
-
 def compress_image_to_bytes(
     raw: bytes,
     target_bytes: int,
@@ -484,6 +473,163 @@ NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
 DEFAULT_MAX_IMAGE_BYTES = 5_000_000   # Notion free-tier per-file cap.
 MAX_BLOCK_TEXT = 1900                 # Notion paragraph rich_text limit (2000).
+NOTION_PAGE_CHILDREN_CAP = 100        # Notion: max children per create/append call.
+# Document text kept per page. Korean is sent \u-escaped (6 bytes a char), so
+# 30k chars ≈ 180KB, well inside Notion's 500KB request limit with the rest.
+DOC_TEXT_PAGE_CHARS = 30_000
+
+
+# ---------------------------------------------------------------- attachments
+#
+# Videos and generic files are uploaded as-is, so anything over the Notion
+# per-file cap can't go in. Instead of dropping it silently, the page (and the
+# 📊 dashboard) carries a link to the kidsnote original. Live-checked
+# 2026-11-15: every attachment object carries ``file_size`` (bytes), and its
+# URLs are permanent public Kakao CDN links (``up-kids-kage.kakao.com/dn/…``,
+# no query string, no login needed, 2025 links still answer 200).
+
+def media_url(obj: dict[str, Any]) -> str:
+    """The best-quality URL of one attachment object ('' when it has none).
+
+    Videos have no ``original`` key, only ``high`` / ``low`` / ``preview``.
+    """
+    for key in ("original", "high", "url"):
+        url = obj.get(key)
+        if isinstance(url, str) and url:
+            return url
+    return ""
+
+
+def fetch_capped(sess: Any, url: str, limit: int, timeout: int) -> bytes | None:
+    """Download ``url``, giving up (``None``) once it passes ``limit`` bytes.
+
+    ``file_size`` can be missing or wrong, so the body is streamed instead of
+    trusting it; HTTP errors raise like ``raise_for_status``.
+    """
+    r = sess.get(url, timeout=timeout, stream=True)
+    try:
+        r.raise_for_status()
+        buf = bytearray()
+        for chunk in r.iter_content(64 * 1024):
+            buf += chunk
+            if len(buf) > limit:
+                return None
+        return bytes(buf)
+    finally:
+        close = getattr(r, "close", None)
+        if close:
+            close()
+
+
+def video_objects(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Video attachments of a report / notice / album. Kidsnote stores a single
+    object (or None) under ``attached_video``; older shapes used a list."""
+    for key in ("attached_video", "video", "attached_videos"):
+        v = item.get(key)
+        if isinstance(v, dict):
+            return [v]
+        if isinstance(v, list) and v:
+            return [x for x in v if isinstance(x, dict)]
+    return []
+
+
+def file_objects(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Generic file attachments (PDF, Excel, ...) of a report / notice / album."""
+    return [f for f in item.get("attached_files") or [] if isinstance(f, dict)]
+
+
+def media_name(obj: dict[str, Any], kind: str) -> str:
+    """Display / upload filename of an attachment."""
+    name = obj.get("original_file_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return f"{kind}_{obj.get('id', 'x')}" + (".mp4" if kind == "video" else ".bin")
+
+
+def declared_size(obj: dict[str, Any]) -> int | None:
+    """``file_size`` from kidsnote metadata, or None when missing / unusable."""
+    size = obj.get("file_size")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return None
+    return size
+
+
+def cap_label(cap: int) -> str:
+    """5_000_000 → '5MB' (the per-file limit as people read it)."""
+    return f"{cap / 1_000_000:g}MB"
+
+
+def format_mb(n_bytes: int) -> str:
+    """5_946_685 → '5.9MB'. Decimal MB, matching the '5MB' cap wording."""
+    mb = n_bytes / 1_000_000
+    return f"{mb:.1f}MB" if mb < 100 else f"{mb:.0f}MB"
+
+
+def oversized_media(item: dict[str, Any], cap: int) -> list[dict[str, Any]]:
+    """Videos / files of ``item`` whose declared size is over ``cap``.
+
+    Used by the 📊 dashboard to list every file Notion can't hold, straight
+    from the kidsnote metadata, so the list covers the whole history (pages
+    published before links existed included) without re-downloading anything.
+    Each entry: ``{kind, name, size, url}``.
+    """
+    out: list[dict[str, Any]] = []
+    for kind, objs in (("video", video_objects(item)), ("file", file_objects(item))):
+        for obj in objs:
+            size = declared_size(obj)
+            if size is not None and size > cap:
+                out.append({"kind": kind, "name": media_name(obj, kind),
+                            "size": size, "url": media_url(obj)})
+    return out
+
+
+def attachment_stats(
+    sources: list[tuple[str, list[dict[str, Any]]]],
+    page_ids: dict[int, str],
+    cap: int,
+) -> dict[str, Any]:
+    """The 📊 dashboard's 📎 section, counted from kidsnote metadata.
+
+    ``sources`` is ``[(label, items), ...]`` (알림장 / 공지 / 앨범), all
+    fetched every run, so the totals are the whole history rather than
+    just this run's uploads, and ``oversized`` lists every video / file
+    Notion can't hold. ``page_ids`` maps a kidsnote id to its Notion page,
+    so the list can link back to the page the file belongs to.
+    """
+    images = videos = files = 0
+    oversized: list[dict[str, Any]] = []
+    for label, items in sources:
+        for item in items:
+            images += sum(1 for x in item.get("attached_images") or [] if isinstance(x, dict))
+            videos += len(video_objects(item))
+            files += len(file_objects(item))
+            over = oversized_media(item, cap)
+            if not over:
+                continue
+            date = str(item.get("date_written") or item.get("created") or "")[:10]
+            try:
+                page_id = page_ids.get(int(item.get("id") or 0), "")
+            except (TypeError, ValueError):
+                page_id = ""
+            for o in over:
+                oversized.append({**o, "date": date, "source": label, "page_id": page_id})
+    return {"images": images, "videos": videos, "files": files,
+            "oversized": oversized, "cap": cap}
+
+
+def _is_linkable(url: str) -> bool:
+    """Notion rejects the whole page for a malformed link, so only plain
+    http(s) URLs within its 2000-char limit become links."""
+    return (
+        isinstance(url, str)
+        and url.startswith(("https://", "http://"))
+        and len(url) <= 2000
+        and not any(c.isspace() for c in url)
+    )
+
+
+def notion_page_url(page_id: str) -> str:
+    return f"https://www.notion.so/{page_id.replace('-', '')}"
 
 # Kidsnote life-record status codes → human Korean. Unknown values are
 # rendered as-is, so missing entries here just degrade gracefully.
@@ -1042,7 +1188,7 @@ class NotionMirror:
                         filename_hint, type(e).__name__,
                     )
                     continue
-                _LOGGER.warning("file upload PUT failed for %s: %s", filename_hint, e)
+                _LOGGER.warning("file upload PUT failed for %s: %s", filename_hint, _safe_err(e))
                 return None
         return None
 
@@ -1118,10 +1264,325 @@ class NotionMirror:
             )
             r.raise_for_status()
         except Exception as e:
-            _LOGGER.warning("%s upload PUT failed for %s: %s", kind, filename, e)
+            _LOGGER.warning("%s upload PUT failed for %s: %s", kind, filename, _safe_err(e))
             return None
 
         return file_upload_id
+
+    def _upload_blob_or_link(
+        self,
+        obj: dict[str, Any],
+        kidsnote_sess: requests.Session,
+        kind: str,  # "video" or "file"
+    ) -> tuple[str | None, dict[str, Any] | None, str]:
+        """Upload one video / file, or say why not.
+
+        Returns ``(file_upload_id, link, text)``: the upload id on success, a
+        ``link`` when it can't go into Notion but the page should link the
+        kidsnote original (``{kind, name, size, url, reason}``, reason
+        ``"too_big"`` or ``"failed"``), and for documents (PDF / HWP / …) the
+        text inside, for the page and Notion search (see doc_text.py).
+
+        Over-cap videos are recognised from kidsnote's ``file_size`` and never
+        downloaded. Over-cap documents up to 20MB are still fetched, only to
+        read their text.
+        """
+        url = media_url(obj)
+        name = media_name(obj, kind)
+        size = declared_size(obj)
+        if not url:
+            return None, None, ""
+
+        def link(reason: str, n_bytes: int | None) -> dict[str, Any]:
+            return {"kind": kind, "name": name, "size": n_bytes, "url": url, "reason": reason}
+
+        def too_big(n_bytes: int) -> bool:
+            if n_bytes > self.max_image_bytes:
+                _LOGGER.info(
+                    "%s %s is %s, over the %s Notion file limit: linking the kidsnote original instead",
+                    kind, name, format_mb(n_bytes), cap_label(self.max_image_bytes),
+                )
+                return True
+            return False
+
+        wants_text = (kind == "file" and doc_text.can_extract(name)
+                      and (size is None or size <= doc_text.MAX_INPUT_BYTES))
+        if size is not None and not wants_text and too_big(size):
+            return None, link("too_big", size), ""
+        limit = doc_text.MAX_INPUT_BYTES if wants_text else self.max_image_bytes
+        try:
+            raw = fetch_capped(kidsnote_sess, url, limit, 180)
+        except Exception as e:
+            _LOGGER.warning("%s download failed (%s): %s", kind, _safe_url(url), _safe_err(e))
+            known_big = size is not None and size > self.max_image_bytes
+            return None, link("too_big" if known_big else "failed", size), ""
+        if raw is None:  # bigger than anything we'd keep
+            too_big(limit + 1)
+            return None, link("too_big", size), ""
+        text = doc_text.extract_text(raw, name) if wants_text else ""
+        real_size = max(len(raw), size or 0)
+        if too_big(real_size):
+            return None, link("too_big", real_size), text
+        fid = self._upload_one_blob(raw, name, kind=kind)
+        if fid:
+            return fid, None, text
+        return None, link("failed", len(raw)), text
+
+    def _upload_media(
+        self,
+        item: dict[str, Any],
+        kidsnote_sess: requests.Session,
+    ) -> dict[str, Any]:
+        """Upload every photo / video / file of a report, notice or album.
+
+        Returns ``{image_ids, images_failed, video_ids, videos_failed,
+        file_ids, files_failed, links, texts}``; ``file_ids`` holds
+        ``(id, name)`` pairs, ``links`` the videos / files that stay on
+        kidsnote and ``texts`` ``(name, text)`` of readable documents (see
+        ``_upload_blob_or_link``).
+        """
+        image_ids: list[str] = []
+        images_failed = 0
+        for img in item.get("attached_images") or []:
+            if not isinstance(img, dict):
+                continue
+            url = (
+                img.get("original")
+                or img.get("high_resize")
+                or img.get("large")
+                or img.get("url")
+            )
+            if not url:
+                images_failed += 1
+                continue
+            try:
+                resp = kidsnote_sess.get(url, timeout=120)
+                resp.raise_for_status()
+                raw_bytes = resp.content
+            except Exception as e:
+                _LOGGER.warning("photo download failed (%s): %s", _safe_url(url), _safe_err(e))
+                images_failed += 1
+                continue
+            hint = img.get("original_file_name") or f"image_{img.get('id', 'x')}.jpg"
+            fid = self._upload_one_image(raw_bytes, hint)
+            if fid:
+                image_ids.append(fid)
+            else:
+                images_failed += 1
+
+        out: dict[str, Any] = {
+            "image_ids": image_ids, "images_failed": images_failed,
+            "video_ids": [], "videos_failed": 0,
+            "file_ids": [], "files_failed": 0,
+            "links": [], "texts": [],
+        }
+        for kind, objs in (("video", video_objects(item)), ("file", file_objects(item))):
+            for obj in objs:
+                fid, link, text = self._upload_blob_or_link(obj, kidsnote_sess, kind)
+                if text:
+                    out["texts"].append((media_name(obj, kind), text))
+                if fid and kind == "video":
+                    out["video_ids"].append(fid)
+                elif fid:
+                    out["file_ids"].append((fid, media_name(obj, kind)))
+                else:
+                    out[f"{kind}s_failed"] += 1
+                    if link:
+                        out["links"].append(link)
+        return out
+
+    def _media_link_blocks(
+        self,
+        links: list[dict[str, Any]],
+        *,
+        how_to: bool = True,
+    ) -> list[dict[str, Any]]:
+        """One bullet per file left on kidsnote, after a gray how-to line
+        (``how_to=False`` when the page already showed it)."""
+        if not links:
+            return []
+        blocks: list[dict[str, Any]] = []
+        if how_to:
+            blocks.append(self._para(
+                "노션에 올리지 못한 파일은 키즈노트 원본 링크로 남겨요. "
+                "파일 이름을 누르면 보거나 저장할 수 있어요.",
+                color="gray",
+            ))
+        for ln in links:
+            rich: list[dict[str, Any]] = [{"type": "text", "text": {"content": "📥 "}}]
+            name_rt: dict[str, Any] = {"content": ln["name"][:200]}
+            if _is_linkable(ln.get("url") or ""):
+                name_rt["link"] = {"url": ln["url"]}
+            rich.append({"type": "text", "text": name_rt})
+            tail = []
+            if ln.get("size"):
+                tail.append(format_mb(ln["size"]))
+            if ln.get("reason") == "too_big":
+                tail.append(f"노션 무료 요금제 한도({cap_label(self.max_image_bytes)}) 초과")
+            else:
+                tail.append("노션 업로드 실패")
+            rich.append({
+                "type": "text",
+                "text": {"content": " · " + " · ".join(tail)},
+                "annotations": {"color": "gray"},
+            })
+            blocks.append({
+                "object": "block",
+                "type": "bulleted_list_item",
+                "bulleted_list_item": {"rich_text": rich},
+            })
+        return blocks
+
+    def _attachment_blocks(
+        self,
+        image_ids: list[str],
+        video_ids: list[str],
+        file_ids: list[tuple[str, str]],
+        links: list[dict[str, Any]] | None = None,
+        texts: list[tuple[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """사진 / 동영상 / 첨부 파일 sections. A section also appears when all
+        its files stayed on kidsnote, so the links have a place to live.
+        Readable documents get a collapsed toggle with their text."""
+        links = links or []
+        texts = texts or []
+        video_links = [ln for ln in links if ln["kind"] == "video"]
+        file_links = [ln for ln in links if ln["kind"] == "file"]
+
+        def heading(text: str) -> dict[str, Any]:
+            return {
+                "object": "block",
+                "type": "heading_3",
+                "heading_3": {"rich_text": [{"type": "text", "text": {"content": text}}]},
+            }
+
+        blocks: list[dict[str, Any]] = []
+        if image_ids:
+            blocks.append(heading("사진"))
+            for fid in image_ids:
+                blocks.append({
+                    "object": "block",
+                    "type": "image",
+                    "image": {"type": "file_upload", "file_upload": {"id": fid}},
+                })
+        if video_ids or video_links:
+            blocks.append(heading("동영상"))
+            for fid in video_ids:
+                blocks.append({
+                    "object": "block",
+                    "type": "video",
+                    "video": {"type": "file_upload", "file_upload": {"id": fid}},
+                })
+            blocks.extend(self._media_link_blocks(video_links))
+        if file_ids or file_links or texts:
+            blocks.append(heading("첨부 파일"))
+            for fid, fname in file_ids:
+                blocks.append({
+                    "object": "block",
+                    "type": "file",
+                    "file": {
+                        "type": "file_upload",
+                        "file_upload": {"id": fid},
+                        "name": fname[:100],
+                    },
+                })
+            blocks.extend(self._media_link_blocks(file_links, how_to=not video_links))
+            budget = DOC_TEXT_PAGE_CHARS
+            for name, text in texts:
+                if budget <= 0:
+                    break
+                blocks.append(self._doc_text_toggle(name, text, budget))
+                budget -= len(text)
+        return blocks
+
+    def _doc_text_toggle(self, name: str, text: str, budget: int) -> dict[str, Any]:
+        """Collapsed '📄 <file> 글 내용' toggle holding a document's text.
+
+        ``budget`` caps the characters so a page stays well inside Notion's
+        request size limit; cut text ends with a pointer to the original.
+        """
+        if len(text) > budget:
+            text = text[:budget].rstrip() + "\n… (이후 내용은 원본 파일에서 확인하세요)"
+        children: list[dict[str, Any]] = [self._para(
+            "첨부 파일의 글자만 옮겼어요. 표 모양·그림은 원본 파일에서 확인하세요.", color="gray",
+        )]
+        chunk = ""
+        for line in text.split("\n"):
+            while len(line) > MAX_BLOCK_TEXT:
+                if chunk:
+                    children.append(self._para(chunk))
+                    chunk = ""
+                children.append(self._para(line[:MAX_BLOCK_TEXT]))
+                line = line[MAX_BLOCK_TEXT:]
+            if chunk and len(chunk) + 1 + len(line) > MAX_BLOCK_TEXT:
+                children.append(self._para(chunk))
+                chunk = line
+            else:
+                chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            children.append(self._para(chunk))
+        return {
+            "object": "block",
+            "type": "toggle",
+            "toggle": {
+                "rich_text": [{"type": "text", "text": {"content": f"📄 {name[:150]} — 글 내용"}}],
+                "children": children[:NOTION_PAGE_CHILDREN_CAP],
+            },
+        }
+
+    def _create_page(
+        self,
+        properties: dict[str, Any],
+        children: list[dict[str, Any]],
+        *,
+        all_or_nothing: bool = True,
+    ) -> dict[str, Any]:
+        """POST /pages with up to 100 children, then append the rest in
+        100-block chunks (Notion rejects a create with more than 100).
+        Raises when the page itself can't be created.
+
+        ``all_or_nothing`` (report / notice / album / menu pages): if an
+        append fails, the half-built page is archived and the error raised,
+        because dedup skips any id already in the DB, so a partial page would
+        never be completed. Dashboards are rebuilt every run and pass False
+        to keep whatever landed."""
+        r = self.session.post(
+            f"{NOTION_API}/pages",
+            headers=self._headers(),
+            json={
+                "parent": {"database_id": self.database_id},
+                "properties": properties,
+                "children": children[:NOTION_PAGE_CHILDREN_CAP],
+            },
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        page = r.json()
+        rest = children[NOTION_PAGE_CHILDREN_CAP:]
+        page_id = page.get("id")
+        for i in range(0, len(rest), NOTION_PAGE_CHILDREN_CAP):
+            if not page_id:
+                break
+            chunk = rest[i:i + NOTION_PAGE_CHILDREN_CAP]
+            try:
+                r2 = self.session.patch(
+                    f"{NOTION_API}/blocks/{page_id}/children",
+                    headers=self._headers(),
+                    json={"children": chunk},
+                    timeout=self.timeout,
+                )
+                r2.raise_for_status()
+            except Exception as e:
+                _LOGGER.warning(
+                    "page %s: appending blocks %d-%d failed: %s",
+                    page_id, NOTION_PAGE_CHILDREN_CAP + i,
+                    NOTION_PAGE_CHILDREN_CAP + i + len(chunk), _safe_err(e),
+                )
+                if all_or_nothing:
+                    self._archive_page(page_id)
+                    raise
+                break
+        return page
 
     # ----------------------------------------------------------- page build
 
@@ -1223,6 +1684,8 @@ class NotionMirror:
         image_upload_ids: list[str],
         video_upload_ids: list[str],
         file_upload_ids: list[tuple[str, str]],  # list of (id, filename)
+        media_links: list[dict[str, Any]] | None = None,
+        media_texts: list[tuple[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         blocks: list[dict[str, Any]] = []
 
@@ -1339,57 +1802,10 @@ class NotionMirror:
             for chunk in self._chunk(body):
                 blocks.append(self._para(chunk))
 
-        # Photos (one image block per uploaded file)
-        if image_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "사진"}}]},
-            })
-            for fid in image_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "image",
-                    "image": {
-                        "type": "file_upload",
-                        "file_upload": {"id": fid},
-                    },
-                })
-
-        # Videos (only those that fit Notion's per-file cap)
-        if video_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "동영상"}}]},
-            })
-            for fid in video_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "video",
-                    "video": {
-                        "type": "file_upload",
-                        "file_upload": {"id": fid},
-                    },
-                })
-
-        # Generic file attachments (PDF, Excel, etc.)
-        if file_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "첨부 파일"}}]},
-            })
-            for fid, fname in file_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "file",
-                    "file": {
-                        "type": "file_upload",
-                        "file_upload": {"id": fid},
-                        "name": fname[:100],
-                    },
-                })
+        # 사진 / 동영상 / 첨부 파일 (+ links to files left on kidsnote)
+        blocks.extend(self._attachment_blocks(
+            image_upload_ids, video_upload_ids, file_upload_ids, media_links, media_texts,
+        ))
 
         return blocks
 
@@ -2268,7 +2684,7 @@ class NotionMirror:
                 resp.raise_for_status()
                 raw = resp.content
             except Exception as e:
-                _LOGGER.warning("menu photo download failed (%s): %s", _safe_url(url), e)
+                _LOGGER.warning("menu photo download failed (%s): %s", _safe_url(url), _safe_err(e))
                 continue
             hint = img.get("original_file_name") or f"menu_{text_field}.jpg"
             fid = self._upload_one_image(raw, hint)
@@ -2466,100 +2882,12 @@ class NotionMirror:
         # the dashboards (_5/_4) and albums (_3), above notices (_1).
         title = f"_2 [{date_str}] 알림장: {prefix_emojis} {tail}"
 
-        # Upload photos first so we can drop image blocks into the page body.
-        image_upload_ids: list[str] = []
-        images_failed = 0
-        for img in report.get("attached_images") or []:
-            if not isinstance(img, dict):
-                continue
-            url = (
-                img.get("original")
-                or img.get("high_resize")
-                or img.get("large")
-                or img.get("url")
-            )
-            if not url:
-                images_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=120)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("photo download failed (%s): %s", _safe_url(url), e)
-                images_failed += 1
-                continue
-            hint = img.get("original_file_name") or f"image_{img.get('id', 'x')}.jpg"
-            fid = self._upload_one_image(raw_bytes, hint)
-            if fid:
-                image_upload_ids.append(fid)
-            else:
-                images_failed += 1
-
-        # Videos: kidsnote stores it as a single object (or None / list of 1).
-        # Notion's per-file cap (5 MiB free) applies; over-cap videos are skipped.
-        video_upload_ids: list[str] = []
-        videos_failed = 0
-        video_objs: list[dict[str, Any]] = []
-        for k in ("attached_video", "video", "attached_videos"):
-            v = report.get(k)
-            if isinstance(v, dict):
-                video_objs.append(v)
-                break
-            if isinstance(v, list) and v:
-                video_objs.extend(x for x in v if isinstance(x, dict))
-                break
-        for vobj in video_objs:
-            url = (
-                vobj.get("original")
-                or vobj.get("high")
-                or vobj.get("url")
-            )
-            if not url:
-                videos_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=180)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("video download failed (%s): %s", _safe_url(url), e)
-                videos_failed += 1
-                continue
-            hint = vobj.get("original_file_name") or f"video_{vobj.get('id', 'x')}.mp4"
-            fid = self._upload_one_blob(raw_bytes, hint, kind="video")
-            if fid:
-                video_upload_ids.append(fid)
-            else:
-                videos_failed += 1
-
-        # Other file attachments (PDF, Excel, etc.) — same 5 MiB cap.
-        file_upload_ids: list[tuple[str, str]] = []
-        files_failed = 0
-        for fobj in report.get("attached_files") or []:
-            if not isinstance(fobj, dict):
-                continue
-            url = fobj.get("original") or fobj.get("url")
-            if not url:
-                files_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=180)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("file download failed (%s): %s", _safe_url(url), e)
-                files_failed += 1
-                continue
-            hint = fobj.get("original_file_name") or f"file_{fobj.get('id', 'x')}.bin"
-            fid = self._upload_one_blob(raw_bytes, hint, kind="file")
-            if fid:
-                file_upload_ids.append((fid, hint))
-            else:
-                files_failed += 1
+        # Upload photos / videos / files first so the page body can embed them.
+        media = self._upload_media(report, kidsnote_sess)
 
         children = self._build_children(
-            report, image_upload_ids, video_upload_ids, file_upload_ids,
+            report, media["image_ids"], media["video_ids"], media["file_ids"],
+            media["links"], media["texts"],
         )
 
         # Append life-record chips to the meta paragraph (first gray paragraph).
@@ -2615,30 +2943,13 @@ class NotionMirror:
             except (ValueError, TypeError):
                 pass
 
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": children,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        page = r.json()
+        page = self._create_page(properties, children)
         return {
             "page_id": page.get("id", ""),
             "page_url": page.get("url", ""),
             "report_id": report_id,
             "title": title,
-            "images_uploaded": len(image_upload_ids),
-            "images_failed": images_failed,
-            "videos_uploaded": len(video_upload_ids),
-            "videos_failed": videos_failed,
-            "files_uploaded": len(file_upload_ids),
-            "files_failed": files_failed,
+            **self._media_counts(media),
         }
 
     # ----------------------------------------------------------- notice / album publish
@@ -2660,92 +2971,8 @@ class NotionMirror:
         Uses the same upload + block-building logic as ``publish_report``.
         ``comment_kind``: URL segment for the comments endpoint (notices/albums).
         """
-        # ---- Upload images ----
-        image_upload_ids: list[str] = []
-        images_failed = 0
-        for img in item.get("attached_images") or []:
-            if not isinstance(img, dict):
-                continue
-            url = (
-                img.get("original")
-                or img.get("high_resize")
-                or img.get("large")
-                or img.get("url")
-            )
-            if not url:
-                images_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=120)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("photo download failed (%s): %s", _safe_url(url), e)
-                images_failed += 1
-                continue
-            hint = img.get("original_file_name") or f"image_{img.get('id', 'x')}.jpg"
-            fid = self._upload_one_image(raw_bytes, hint)
-            if fid:
-                image_upload_ids.append(fid)
-            else:
-                images_failed += 1
-
-        # ---- Upload videos ----
-        video_upload_ids: list[str] = []
-        videos_failed = 0
-        video_objs: list[dict[str, Any]] = []
-        for k in ("attached_video", "video", "attached_videos"):
-            v = item.get(k)
-            if isinstance(v, dict):
-                video_objs.append(v)
-                break
-            if isinstance(v, list) and v:
-                video_objs.extend(x for x in v if isinstance(x, dict))
-                break
-        for vobj in video_objs:
-            url = vobj.get("original") or vobj.get("high") or vobj.get("url")
-            if not url:
-                videos_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=180)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("video download failed (%s): %s", _safe_url(url), e)
-                videos_failed += 1
-                continue
-            hint = vobj.get("original_file_name") or f"video_{vobj.get('id', 'x')}.mp4"
-            fid = self._upload_one_blob(raw_bytes, hint, kind="video")
-            if fid:
-                video_upload_ids.append(fid)
-            else:
-                videos_failed += 1
-
-        # ---- Upload generic files ----
-        file_upload_ids: list[tuple[str, str]] = []
-        files_failed = 0
-        for fobj in item.get("attached_files") or []:
-            if not isinstance(fobj, dict):
-                continue
-            url = fobj.get("original") or fobj.get("url")
-            if not url:
-                files_failed += 1
-                continue
-            try:
-                resp = kidsnote_sess.get(url, timeout=180)
-                resp.raise_for_status()
-                raw_bytes = resp.content
-            except Exception as e:
-                _LOGGER.warning("file download failed (%s): %s", _safe_url(url), e)
-                files_failed += 1
-                continue
-            hint = fobj.get("original_file_name") or f"file_{fobj.get('id', 'x')}.bin"
-            fid = self._upload_one_blob(raw_bytes, hint, kind="file")
-            if fid:
-                file_upload_ids.append((fid, hint))
-            else:
-                files_failed += 1
+        # ---- Upload photos / videos / files ----
+        media = self._upload_media(item, kidsnote_sess)
 
         # ---- Build body blocks ----
         blocks: list[dict[str, Any]] = []
@@ -2755,47 +2982,10 @@ class NotionMirror:
         if body_text:
             for chunk in self._chunk(body_text):
                 blocks.append(self._para(chunk))
-
-        if image_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "사진"}}]},
-            })
-            for fid in image_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "image",
-                    "image": {"type": "file_upload", "file_upload": {"id": fid}},
-                })
-        if video_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "동영상"}}]},
-            })
-            for fid in video_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "video",
-                    "video": {"type": "file_upload", "file_upload": {"id": fid}},
-                })
-        if file_upload_ids:
-            blocks.append({
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": [{"type": "text", "text": {"content": "첨부 파일"}}]},
-            })
-            for fid, fname in file_upload_ids:
-                blocks.append({
-                    "object": "block",
-                    "type": "file",
-                    "file": {
-                        "type": "file_upload",
-                        "file_upload": {"id": fid},
-                        "name": fname[:100],
-                    },
-                })
+        blocks.extend(self._attachment_blocks(
+            media["image_ids"], media["video_ids"], media["file_ids"], media["links"],
+            media["texts"],
+        ))
 
         # ---- Append comments (parent + teacher replies) at the end ----
         # comment_kind is `"notices"` or `"albums"`. Notices are center-wide
@@ -2820,29 +3010,26 @@ class NotionMirror:
                 properties[self._prop_date] = {"date": {"start": d}}
             except (ValueError, TypeError):
                 pass
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": blocks,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        page = r.json()
+        page = self._create_page(properties, blocks)
         return {
             "page_id": page.get("id", ""),
             "title": title,
             "item_id": item_id,
-            "images_uploaded": len(image_upload_ids),
-            "images_failed": images_failed,
-            "videos_uploaded": len(video_upload_ids),
-            "videos_failed": videos_failed,
-            "files_uploaded": len(file_upload_ids),
-            "files_failed": files_failed,
+            **self._media_counts(media),
+        }
+
+    @staticmethod
+    def _media_counts(media: dict[str, Any]) -> dict[str, int]:
+        """Per-page attachment counters the run log prints."""
+        return {
+            "images_uploaded": len(media["image_ids"]),
+            "images_failed": media["images_failed"],
+            "videos_uploaded": len(media["video_ids"]),
+            "videos_failed": media["videos_failed"],
+            "files_uploaded": len(media["file_ids"]),
+            "files_failed": media["files_failed"],
+            "media_links": len(media["links"]),
+            "doc_texts": len(media["texts"]),
         }
 
     def publish_notice(
@@ -2993,7 +3180,7 @@ class NotionMirror:
                         else:
                             images_failed += 1
                     except Exception as e:
-                        _LOGGER.warning("menu photo download failed (%s): %s", _safe_url(url), e)
+                        _LOGGER.warning("menu photo download failed (%s): %s", _safe_url(url), _safe_err(e))
                         images_failed += 1
 
         # Resolve property names + assemble payload.
@@ -3010,19 +3197,7 @@ class NotionMirror:
             except (ValueError, TypeError):
                 pass
 
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": blocks,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        page = r.json()
+        page = self._create_page(properties, blocks)
         return {
             "page_id": page.get("id", ""),
             "page_url": page.get("url", ""),
@@ -3079,6 +3254,9 @@ class NotionMirror:
     INTERESTS_TITLE = "_4 🌱 분기별 관심사"
     TEACHER_THANKS_REPORT_ID = -7
     TEACHER_THANKS_TITLE = "_4 💌 연도별 선생님께"
+    # Rule-based (no LLM) 🎒 requests + 📅 upcoming dates, see supplies.py.
+    SUPPLIES_REPORT_ID = -8
+    SUPPLIES_TITLE = "_5 📋 준비물·일정"
 
     @classmethod
     def _dashboard_title(cls, template: str) -> str:
@@ -3169,19 +3347,8 @@ class NotionMirror:
             properties[self._prop_date] = {
                 "date": {"start": datetime.now().date().isoformat()},
             }
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": blocks,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        return r.json()
+        # The 📥 list can run past Notion's 100-blocks-per-create limit.
+        return self._create_page(properties, blocks, all_or_nothing=False)
 
     @staticmethod
     def _mermaid_block(code: str) -> dict[str, Any]:
@@ -3297,19 +3464,27 @@ class NotionMirror:
 
         # ---- 첨부물 통계 ----
         att = stats.get("attachments") or {}
+        oversized = att.get("oversized") or []
+        cap = cap_label(att.get("cap") or self.max_image_bytes)
         if att:
-            blocks.append(self._h2("📎 첨부물 누계"))
+            blocks.append(self._h2("📎 첨부물 누계 (키즈노트 기준)"))
+
+            def over_note(kind: str) -> str:
+                n = sum(1 for o in oversized if o.get("kind") == kind)
+                return f"  ({cap}가 넘어 원본 링크로 남긴 {n:,} 개 포함)" if n else ""
+
             lines = [
                 f"📷 사진 {att.get('images', 0):,} 장",
-                f"🎬 동영상 {att.get('videos', 0):,} 개  (5MB 이상 skip {att.get('videos_skipped', 0)} 개)",
-                f"📄 첨부파일 {att.get('files', 0):,} 개  (5MB 이상 skip {att.get('files_skipped', 0)} 개)",
+                f"🎬 동영상 {att.get('videos', 0):,} 개{over_note('video')}",
+                f"📄 첨부파일 {att.get('files', 0):,} 개{over_note('file')}",
             ]
             for line in lines:
-                blocks.append({
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": [{"type": "text", "text": {"content": line}}]},
-                })
+                blocks.append(self._para(line))
+            if oversized:
+                blocks.append(self._para(
+                    "📥 노션에 못 올린 파일의 원본 링크는 이 페이지 맨 아래에 있어요.",
+                    color="gray",
+                ))
 
         # ---- 연도별 상세 (per-year breakdown) ----
         per_year = stats.get("per_year") or []
@@ -3372,6 +3547,55 @@ class NotionMirror:
                         )
                     ))
 
+        # ---- 📥 노션에 못 올린 파일 (last: the list can be long) ----
+        if oversized:
+            blocks.extend(self._oversized_list_blocks(oversized, cap))
+
+        return blocks
+
+    def _oversized_list_blocks(
+        self,
+        oversized: list[dict[str, Any]],
+        cap: str,
+    ) -> list[dict[str, Any]]:
+        """Dashboard list of every video / file over the Notion cap, newest
+        first: date · source (linked to its Notion page when known) · name
+        (linked to the kidsnote original) · size."""
+        blocks: list[dict[str, Any]] = [
+            self._h2(f"📥 노션에 못 올린 파일 {len(oversized):,}개"),
+            self._para(
+                f"노션 무료 요금제는 파일당 {cap}까지만 올릴 수 있어요. "
+                "파일 이름을 누르면 키즈노트 원본을 보거나 저장할 수 있어요.",
+                color="gray",
+            ),
+        ]
+        ordered = sorted(
+            oversized,
+            key=lambda o: (o.get("date") or "", o.get("name") or ""),
+            reverse=True,
+        )
+        for o in ordered:
+            rich: list[dict[str, Any]] = []
+            if o.get("date"):
+                rich.append({"type": "text", "text": {"content": f"{o['date']} · "}})
+            rich.append(self._page_link_rt(o.get("source") or "키즈노트", o.get("page_id") or ""))
+            icon = "🎬" if o.get("kind") == "video" else "📄"
+            rich.append({"type": "text", "text": {"content": f" · {icon} "}})
+            name: dict[str, Any] = {"content": (o.get("name") or "")[:200]}
+            if _is_linkable(o.get("url") or ""):
+                name["link"] = {"url": o["url"]}
+            rich.append({"type": "text", "text": name})
+            if o.get("size"):
+                rich.append({
+                    "type": "text",
+                    "text": {"content": f" · {format_mb(o['size'])}"},
+                    "annotations": {"color": "gray"},
+                })
+            blocks.append({
+                "object": "block",
+                "type": "bulleted_list_item",
+                "bulleted_list_item": {"rich_text": rich},
+            })
         return blocks
 
 
@@ -3396,20 +3620,8 @@ class NotionMirror:
             properties[self._prop_date] = {
                 "date": {"start": datetime.now().date().isoformat()},
             }
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": blocks,
-        }
         try:
-            r = self.session.post(
-                f"{NOTION_API}/pages",
-                headers=self._headers(),
-                json=payload,
-                timeout=self.timeout,
-            )
-            r.raise_for_status()
-            return r.json()
+            return self._create_page(properties, blocks, all_or_nothing=False)
         except Exception as e:
             _LOGGER.warning("nutrition publish failed: %s", e)
             return None
@@ -3503,6 +3715,132 @@ class NotionMirror:
 
     # ----------------------------------------------------------- LLM dashboards
 
+    # ----------------------------------------------------------- 📋 준비물·일정
+
+    _WEEKDAY_KO = "월화수목금토일"
+
+    @classmethod
+    def _md(cls, d: Any, *, weekday: bool = True) -> str:
+        """date → '11/20(금)' (or '11/20')."""
+        text = f"{d.month}/{d.day}"
+        return f"{text}({cls._WEEKDAY_KO[d.weekday()]})" if weekday else text
+
+    @staticmethod
+    def _page_link_rt(label: str, page_id: str, color: str | None = None) -> dict[str, Any]:
+        """Rich text ``label``, linked to the Notion page when its id is known."""
+        text: dict[str, Any] = {"content": label}
+        if page_id:
+            text["link"] = {"url": notion_page_url(page_id)}
+        rt: dict[str, Any] = {"type": "text", "text": text}
+        if color:
+            rt["annotations"] = {"color": color}
+        return rt
+
+    @classmethod
+    def _source_rt(cls, source: str, title: str, page_id: str) -> dict[str, Any]:
+        """'알림장' / '공지: 11월 3주 가정통신문', linked to its Notion page."""
+        label = source
+        if title:
+            short = title if len(title) <= 30 else title[:30].rstrip() + "…"
+            label = f"{source}: {short}"
+        return cls._page_link_rt(label, page_id, "gray")
+
+    def _supplies_blocks(self, board: Any, titles: dict[int, str]) -> list[dict[str, Any]]:
+        """Body of the 📋 page from a ``supplies.Board``. ``titles`` maps a
+        notice id to its title so short lines (``* 준비물 : 원복``) say which
+        notice they belong to."""
+        from supplies import EVENT_AHEAD_DAYS, REQUEST_LOOKBACK_DAYS, KST
+
+        def bullet(rich: list[dict[str, Any]]) -> dict[str, Any]:
+            return {"object": "block", "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": rich}}
+
+        def plain(text: str, **ann: Any) -> dict[str, Any]:
+            rt: dict[str, Any] = {"type": "text", "text": {"content": text}}
+            if ann:
+                rt["annotations"] = ann
+            return rt
+
+        blocks: list[dict[str, Any]] = [{
+            "object": "block",
+            "type": "callout",
+            "callout": {
+                "rich_text": [plain(
+                    "선생님·원에서 쓴 글과 댓글에서 준비물·요청 문장과 날짜가 적힌 일정을 "
+                    "원문 그대로 모았어요. 오른쪽 링크를 누르면 원래 글이 열려요.\n"
+                    f"마지막 갱신: {datetime.now(KST).strftime('%Y-%m-%d %H:%M')}"
+                )],
+                "icon": {"type": "emoji", "emoji": "📋"},
+                "color": "blue_background",
+            },
+        }]
+
+        blocks.append(self._h2(f"📅 다가오는 일정 ({len(board.events)})"))
+        if not board.events:
+            blocks.append(self._para(
+                f"앞으로 {EVENT_AHEAD_DAYS}일 안의 날짜가 적힌 일정이 없어요.", color="gray"))
+        for e in board.events:
+            when = self._md(e.start)
+            if e.end != e.start:
+                when += f"–{self._md(e.end)}"
+            rich = []
+            if e.start <= board.today <= e.end:
+                rich.append(plain("오늘 ", bold=True, color="red"))
+            rich += [plain(when, bold=True), plain(f" · {e.text} · "),
+                     self._source_rt(e.source, titles.get(e.item_id, ""), e.page_id)]
+            blocks.append(bullet(rich))
+
+        blocks.append(self._h2(f"🎒 준비물·요청 — 최근 {REQUEST_LOOKBACK_DAYS}일 ({len(board.requests)})"))
+        if not board.requests:
+            blocks.append(self._para(
+                f"최근 {REQUEST_LOOKBACK_DAYS}일 동안 선생님 글에서 찾은 요청이 없어요.", color="gray"))
+        for r in board.requests:
+            rich = [plain(self._md(r.posted, weekday=False), bold=True),
+                    plain(f" · {r.text} · "),
+                    self._source_rt(r.source, titles.get(r.item_id, ""), r.page_id)]
+            blocks.append(bullet(rich))
+
+        blocks.append(self._para(
+            "글에 적힌 문장을 그대로 옮겨요. '다음 주 월요일'처럼 날짜 숫자 없이 적힌 일정은 "
+            "📅에 나오지 않으니 🎒 목록도 함께 확인하세요.",
+            color="gray",
+        ))
+        return blocks
+
+    def publish_supplies(
+        self,
+        board: Any,
+        titles: dict[int, str],
+        calendar_db_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Replace the singleton ``📋 준비물·일정`` page (with a link to the
+        📅 calendar database when there is one)."""
+        blocks = self._supplies_blocks(board, titles)
+        if calendar_db_id:
+            # A plain link: Notion's link_to_page block rejects inline databases
+            # ("database_id must reference a collection_view_page", live 2026-11-18).
+            blocks.insert(1, {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {"rich_text": [
+                    {"type": "text", "text": {"content": "📅 날짜가 있는 일정은 "}},
+                    {"type": "text", "text": {"content": "📅 키즈노트 일정",
+                                              "link": {"url": notion_page_url(calendar_db_id)}},
+                     "annotations": {"bold": True}},
+                    {"type": "text", "text": {"content": " 달력에도 쌓여요."}},
+                ]},
+            })
+        return self._replace_singleton(
+            self.SUPPLIES_REPORT_ID,
+            self._dashboard_title(self.SUPPLIES_TITLE),
+            blocks,
+        )
+
+    def sync_calendar(self, board: Any, titles: dict[int, str], read: set[tuple[int, str]]) -> str | None:
+        """📅 키즈노트 일정 database (see notion_calendar.py); its id or None."""
+        from notion_calendar import CalendarSync
+        return CalendarSync(self).sync(board, titles, read)
+
     def _replace_singleton(
         self,
         report_id: int,
@@ -3526,51 +3864,13 @@ class NotionMirror:
             props[self._prop_date] = {
                 "date": {"start": datetime.now().date().isoformat()},
             }
-        # Notion caps page-create children to 100. If we have more
-        # blocks (e.g. 345-alimnota milestone page), create the page
-        # with the first 100 and PATCH the rest in chunks.
-        NOTION_PAGE_CHILDREN_CAP = 100
-        initial = blocks[:NOTION_PAGE_CHILDREN_CAP]
-        overflow = blocks[NOTION_PAGE_CHILDREN_CAP:]
+        # Notion caps page-create children to 100; _create_page appends the
+        # rest (e.g. a 345-alimnota milestone page) and keeps what landed.
         try:
-            r = self.session.post(
-                f"{NOTION_API}/pages",
-                headers=self._headers(),
-                json={
-                    "parent": {"database_id": self.database_id},
-                    "properties": props,
-                    "children": initial,
-                },
-                timeout=self.timeout,
-            )
-            r.raise_for_status()
-            page = r.json()
+            return self._create_page(props, blocks, all_or_nothing=False)
         except Exception as e:
             _LOGGER.warning("singleton page publish failed (%s): %s", title, e)
             return None
-        if not overflow:
-            return page
-        page_id = page.get("id")
-        if not page_id:
-            return page
-        # Append remaining blocks in 100-children chunks
-        for i in range(0, len(overflow), NOTION_PAGE_CHILDREN_CAP):
-            chunk = overflow[i:i + NOTION_PAGE_CHILDREN_CAP]
-            try:
-                r2 = self.session.patch(
-                    f"{NOTION_API}/blocks/{page_id}/children",
-                    headers=self._headers(),
-                    json={"children": chunk},
-                    timeout=self.timeout,
-                )
-                r2.raise_for_status()
-            except Exception as e:
-                _LOGGER.warning(
-                    "singleton overflow chunk %d-%d failed (%s): %s",
-                    i, i + len(chunk), title, e,
-                )
-                break
-        return page
 
     def publish_growth_story(
         self,

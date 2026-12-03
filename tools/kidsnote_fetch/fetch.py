@@ -37,7 +37,8 @@ from urllib.parse import urlparse
 
 import requests
 
-from secret_input import clean_secret, mask_name  # local module
+from secret_input import child_label, clean_secret, mask_name, masked_value, match_children  # local module
+from secret_input import safe_err as _safe_err, safe_url as _safe_url  # local module
 
 try:
     import browser_cookie3
@@ -98,18 +99,6 @@ DASHBOARD_RESERVE_SEC = 30 * 60       # 30 min reserved for dashboards
 def _remaining_budget() -> float:
     """Seconds remaining in the workflow's self-imposed time budget."""
     return TIME_BUDGET_SEC - (time.monotonic() - _START_TIME)
-
-
-def _safe_url(url: str) -> str:
-    """Strip the query string from a URL so signed-URL tokens never reach logs.
-
-    Kidsnote media URLs carry temporary signed-URL tokens that can be replayed
-    before they expire; the path/host part is fine for debugging, the query
-    string is the only sensitive bit.
-    """
-    if not isinstance(url, str):
-        return str(url)
-    return url.split("?", 1)[0]
 
 
 def _load_env_file(path: Path) -> dict[str, str]:
@@ -485,8 +474,103 @@ def _download_attachment(
         return True
     except Exception as e:
         _LOGGER.warning("attachment %s (%s) failed in %s: %s",
-                        name, _safe_url(url), folder.name, e)
+                        name, _safe_url(url), folder.name, _safe_err(e))
         return False
+
+
+def _live_page_ids(
+    page_map: dict[int, str],
+    publish_results: list[dict[str, Any]],
+    force_refresh: bool,
+) -> dict[int, str]:
+    """kidsnote id → Notion page id for the 📥 dashboard links.
+
+    Pages created this run win. Under --force-refresh the pre-run pages are
+    archived as they get replaced, so only this run's pages are safe to link.
+    """
+    out: dict[int, str] = {} if force_refresh else dict(page_map)
+    for res in publish_results:
+        rid = res.get("report_id", res.get("item_id"))
+        if rid is not None and res.get("page_id"):
+            out[int(rid)] = res["page_id"]
+    return out
+
+
+SUPPLIES_COMMENT_RESERVE_SEC = 5 * 60   # stop comment lookups this close to the cap
+# Attached documents re-read per run for the 📋 board (newest posts first):
+# enough for a month of plans / 가정통신문, small enough to stay cheap every 6h.
+SUPPLIES_MAX_ATTACHMENTS = 12
+
+
+def _publish_supplies(
+    mirror: Any,
+    sess: requests.Session,
+    reports: list[dict[str, Any]],
+    notices: list[dict[str, Any]],
+    page_ids: dict[int, str],
+) -> None:
+    """📋 준비물·일정 page. Never fails the run: any error is a warning.
+
+    Comment lookups (a handful per run) stop when the job is within a few
+    minutes of its time cap, so a slow kidsnote can't push the run over it.
+    """
+    try:
+        import doc_text
+        import supplies
+        from notion_mirror import declared_size, fetch_capped, file_objects, media_name, media_url
+        lookups = 0
+
+        def comments_of(kind: str, item: dict[str, Any]) -> list[dict[str, Any]]:
+            nonlocal lookups
+            if _remaining_budget() < SUPPLIES_COMMENT_RESERVE_SEC:
+                return []
+            lookups += 1
+            return mirror._fetch_comments(sess, kind, int(item["id"]))
+
+        downloads = 0
+
+        def attachment_texts_of(item: dict[str, Any]) -> list[tuple[str, str]]:
+            """Text of the readable documents attached to a teacher post."""
+            nonlocal downloads
+            out: list[tuple[str, str]] = []
+            for obj in file_objects(item):
+                name, url, size = media_name(obj, "file"), media_url(obj), declared_size(obj)
+                if not (url and doc_text.can_extract(name)):
+                    continue
+                if size is not None and size > doc_text.MAX_INPUT_BYTES:
+                    continue
+                if (downloads >= SUPPLIES_MAX_ATTACHMENTS
+                        or _remaining_budget() < SUPPLIES_COMMENT_RESERVE_SEC):
+                    break
+                downloads += 1
+                try:
+                    raw = fetch_capped(sess, url, doc_text.MAX_INPUT_BYTES, 60)
+                except Exception as e:
+                    _LOGGER.info("📋 attachment %s not read: %s", name, _safe_err(e))
+                    continue
+                text = doc_text.extract_text(raw or b"", name)
+                if text:
+                    out.append((name, text))
+            return out
+
+        posts = supplies.posts_from_kidsnote(reports, notices, page_ids, comments_of,
+                                             attachment_texts_of=attachment_texts_of)
+        board = supplies.build_board(posts)
+        titles = {int(n["id"]): (n.get("title") or "").strip()
+                  for n in notices if n.get("id") is not None}
+        calendar_id = None
+        try:
+            calendar_id = mirror.sync_calendar(board, titles, {(p.item_id, p.source) for p in posts})
+        except Exception as e:  # the calendar is extra: never block the 📋 page
+            _LOGGER.warning("calendar sync failed: %s", _safe_err(e))
+        mirror.publish_supplies(board, titles, calendar_id)
+        _LOGGER.info(
+            "📋 Supplies page updated (%d upcoming dates, %d requests; %d posts read, "
+            "%d comment lookups, %d attachments read)", len(board.events), len(board.requests),
+            len(posts), lookups, downloads,
+        )
+    except Exception as e:
+        _LOGGER.warning("supplies publish failed: %s", _safe_err(e))
 
 
 def _resolve_secret(env: dict[str, str], key: str) -> str:
@@ -549,19 +633,20 @@ def _pick_child(
             avail = ", ".join(f"{c.get('id')}={mask_name(c.get('name'))}" for c in children)
             sys.exit(f"--child-id {child_id} not in your profile. Available: {avail}")
         return match
-    if child_name:
-        needle = clean_secret(child_name).lower()
-        matches = [c for c in children if needle in (c.get("name") or "").lower()]
-        if len(matches) == 0:
-            avail = ", ".join(f"{c.get('id')}={mask_name(c.get('name'))}" for c in children)
+    if clean_secret(child_name):
+        # Same rule as preflight.py (secret_input.match_children).
+        outcome, matches = match_children(children, child_name)
+        avail = ", ".join(f"{c.get('id')}={child_label(c)}" for c in children)
+        if outcome == "several":
+            sys.exit(f"--child-name {masked_value(child_name)!r} holds more than one name; "
+                     f"give one child per slot. Available: {avail}")
+        if outcome == "none":
+            sys.exit(f"--child-name {masked_value(child_name)!r} matched no child. Available: {avail}")
+        if outcome == "many":
+            picked = ", ".join(f"{c.get('id')}={child_label(c)}" for c in matches)
             sys.exit(
-                f"--child-name {mask_name(child_name)!r} matched no child. Available: {avail}"
-            )
-        if len(matches) > 1:
-            avail = ", ".join(f"{c.get('id')}={mask_name(c.get('name'))}" for c in matches)
-            sys.exit(
-                f"--child-name {mask_name(child_name)!r} ambiguous ({len(matches)} matches): "
-                f"{avail}. Use --child-id instead for an exact pick."
+                f"--child-name {masked_value(child_name)!r} ambiguous ({len(matches)} matches): "
+                f"{picked}. Use --child-id instead for an exact pick."
             )
         return matches[0]
     if child_index is not None:
@@ -938,6 +1023,10 @@ def main(argv: list[str] | None = None) -> int:
                 file_tot = res.get("files_uploaded", 0) + res.get("files_failed", 0)
                 if file_tot:
                     parts.append(f"file={res['files_uploaded']}/{file_tot}")
+                if res.get("media_links"):
+                    parts.append(f"kidsnote-link={res['media_links']}")
+                if res.get("doc_texts"):
+                    parts.append(f"doc-text={res['doc_texts']}")
                 attach_str = (" " + " ".join(parts)) if parts else ""
                 _LOGGER.info(
                     "%s %5.1f%% (%d/%d) | Notion +1 id=%d%s",
@@ -1103,6 +1192,9 @@ def main(argv: list[str] | None = None) -> int:
         import time as _t
         _t.sleep(2.0)
 
+    # kidsnote id → Notion page, for the 📊 / 📋 links back to each post.
+    live_page_ids = _live_page_ids(page_map, publish_results, args.force_refresh)
+
     # ---- 📊 Stats dashboard ----
     if mirror is not None and reports:
         _LOGGER.info("📊 Dashboard: computing stats from %d reports...", len(reports))
@@ -1160,13 +1252,20 @@ def main(argv: list[str] | None = None) -> int:
                 if yr:
                     per_year[yr]["weather"][r["weather"]] += 1
 
-        att = {
-            "images": sum(p.get("images_uploaded", 0) for p in publish_results),
-            "videos": sum(p.get("videos_uploaded", 0) for p in publish_results),
-            "videos_skipped": sum(p.get("videos_failed", 0) for p in publish_results),
-            "files": sum(p.get("files_uploaded", 0) for p in publish_results),
-            "files_skipped": sum(p.get("files_failed", 0) for p in publish_results),
-        }
+        # 📎 totals + the 📥 list of files Notion can't hold, counted from the
+        # kidsnote metadata of everything fetched (not just this run's
+        # uploads, which reset to 0 on every quiet 6-hourly run).
+        from notion_mirror import attachment_stats
+        att = attachment_stats(
+            [("알림장", reports), ("공지", notices), ("앨범", albums)],
+            live_page_ids, mirror.max_image_bytes,
+        )
+        _LOGGER.info(
+            "📎 attachments: %d photos, %d videos, %d files; %d over the %s Notion limit "
+            "(listed with kidsnote links on the 📊 dashboard)",
+            att["images"], att["videos"], att["files"], len(att["oversized"]),
+            f"{mirror.max_image_bytes / 1_000_000:g}MB",
+        )
 
         # Per-year stats payload (newest first)
         per_year_payload: list[dict[str, Any]] = []
@@ -1256,6 +1355,12 @@ def main(argv: list[str] | None = None) -> int:
                          len(item_counter), len(group_counter))
         except Exception as e:
             _LOGGER.warning("nutrition publish failed: %s", e)
+        import time as _t
+        _t.sleep(0.5)
+
+    # ---- 📋 준비물·일정 (rule-based, no LLM; see supplies.py) ----
+    if mirror is not None and (reports or notices):
+        _publish_supplies(mirror, sess, reports, notices, live_page_ids)
         import time as _t
         _t.sleep(0.5)
 
