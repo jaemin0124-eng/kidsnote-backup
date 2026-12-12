@@ -107,10 +107,10 @@ on:
   # stopped at date X"). At 6h interval, each cycle has time to drain
   # before the next one fires.
   schedule:
-    - cron: "15 */6 * * *"
+    - cron: "37 */6 * * *"
 
 permissions:
-  contents: read
+  contents: write
   # actions: write lets the keepalive step below re-enable this
   # workflow so GitHub's 60-day inactivity rule can't switch cron off.
   actions: write
@@ -348,3 +348,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/kidsnote-to-notion.yml/enable"
+
+  sync-upstream:
+    # Keep the fork updated after the backup; the API refuses conflicting merges.
+    if: ${{ github.event_name == 'schedule' && github.repository == 'jaemin0124-eng/kidsnote-backup' }}
+    needs: [mirror]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync upstream changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main
