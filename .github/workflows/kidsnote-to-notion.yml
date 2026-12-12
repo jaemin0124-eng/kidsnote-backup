@@ -25,6 +25,9 @@
 name: Kidsnote → Notion mirror
 
 on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/kidsnote-to-notion.yml"]
   workflow_dispatch:
     inputs:
       # Layout principle (2026-05-23 user feedback): default values reflect
@@ -351,7 +354,7 @@ jobs:
 
   sync-upstream:
     # Keep the fork updated after the backup; the API refuses conflicting merges.
-    if: ${{ github.event_name == 'schedule' && github.repository == 'jaemin0124-eng/kidsnote-backup' }}
+    if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push') && github.repository == 'jaemin0124-eng/kidsnote-backup' }}
     needs: [mirror]
     runs-on: ubuntu-latest
     steps:
